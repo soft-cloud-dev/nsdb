@@ -5,9 +5,14 @@ import shutil
 from pathlib import Path
 
 
+def _open_text_read(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, "rt", encoding="utf-8", buffering=1024 * 1024)
+
+
 def parse_k_header(path: Path) -> int:
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8") as fh:
+    with _open_text_read(path) as fh:
         for line in fh:
             if line.startswith("# k="):
                 return int(line.split("=", 1)[1].strip())
@@ -17,8 +22,7 @@ def parse_k_header(path: Path) -> int:
 
 
 def iter_count_rows(path: Path):
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8") as fh:
+    with _open_text_read(path) as fh:
         for line in fh:
             line = line.rstrip("\n")
             if not line or line.startswith("#"):
@@ -73,13 +77,13 @@ def build_diff(
 
 
 def write_gzip_copy(path: Path):
-    with open(path, "rb") as src, open(str(path) + ".gz", "wb") as raw:
+    with open(path, "rb", buffering=1024 * 1024) as src, open(str(path) + ".gz", "wb", buffering=1024 * 1024) as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as dst:
-            shutil.copyfileobj(src, dst)
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
 
 
 def write_public_snapshot(path: Path, counts: dict[str, int], k: int, current_tag: str, coverage_complete: str = "true", excluded_zones: str = "none"):
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as fh:
         fh.write(f"# k={k}\n")
         fh.write(f"# snapshot={current_tag}\n")
         fh.write(f"# coverage_complete={coverage_complete}\n")
@@ -248,7 +252,7 @@ def main():
     )
 
     diff_path = args.out / "delegation-changes.txt"
-    with open(diff_path, "w", encoding="utf-8", newline="\n") as fh:
+    with open(diff_path, "w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as fh:
         fh.write(f"# k={args.k}\n")
         fh.write(f"# previous_k={previous_k_text}\n")
         fh.write(f"# previous_visibility_k={previous_visibility_k if has_previous else 'none'}\n")
@@ -268,7 +272,7 @@ def main():
     write_gzip_copy(diff_path)
 
     ns_changes_path = args.out / "nameserver-changes.txt"
-    with open(ns_changes_path, "w", encoding="utf-8", newline="\n") as fh:
+    with open(ns_changes_path, "w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as fh:
         fh.write(f"# k={args.k}\n")
         fh.write(f"# previous_k={previous_k_text}\n")
         fh.write(f"# previous_visibility_k={previous_visibility_k if has_previous else 'none'}\n")

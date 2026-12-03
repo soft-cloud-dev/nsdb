@@ -5,7 +5,9 @@ from pathlib import Path
 
 
 def opener(path: Path):
-    return gzip.open if path.suffix == ".gz" else open
+    if path.suffix == ".gz":
+        return lambda p, mode, **kw: gzip.open(p, mode, **kw)
+    return lambda p, mode, **kw: open(p, mode, buffering=1024 * 1024, **kw)
 
 
 def parse_snapshot(path: Path):
@@ -94,7 +96,11 @@ def main():
         print("Public verification skipped: k was lowered and the old snapshot cannot reveal newly visible rows")
         return
 
-    prev_at_cur_k = {name: count for name, count in prev_rows.items() if count >= cur_k}
+    prev_at_cur_k = (
+        prev_rows
+        if cur_k == prev_k
+        else {name: count for name, count in prev_rows.items() if count >= cur_k}
+    )
     expected_diff, expected_crossings = expected(prev_at_cur_k, cur_rows, cur_k)
     if actual_diff != expected_diff:
         raise SystemExit("delegation-changes.txt is not a pure function of the two public snapshots")

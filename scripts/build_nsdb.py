@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 import argparse
 import collections
+import functools
 import gzip
 import io
 import json
+import re
 import sqlite3
 import tarfile
 from pathlib import Path
+
+_SAFE_OCTETS = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789-_")
+_ESCAPED_OCTETS = tuple(
+    chr(octet) if octet in _SAFE_OCTETS else f"\\{octet:03d}"
+    for octet in range(128)
+)
+_SIMPLE_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?\Z")
 
 
 # These fixed codes may appear in public CI logs; exception messages may not.
@@ -123,30 +132,25 @@ def _parse_master_name(value: str) -> list[bytes]:
 
 
 def _canonical_label(label: bytes, original: str) -> str:
-    if any(octet >= 128 for octet in label):
+    if not label.isascii():
         raise ZoneValidationError("dns_label_non_ascii", f"non-ASCII DNS label; expected A-label form: {original!r}")
 
-    lowered = bytes(
-        octet + 32 if 65 <= octet <= 90 else octet
-        for octet in label
-    )
+    lowered = label.lower()
 
     # DNS label comparison is ASCII case-insensitive (RFC 4343).
     # An xn-- prefix does not require a DNS name, particularly an NS
     # target, to pass Python's legacy IDNA2003 Unicode round-trip.
     # Preserve the exact lowercased ASCII DNS label without decoding it.
 
-    safe = bytearray(b"abcdefghijklmnopqrstuvwxyz0123456789-_")
-    output = []
-    for octet in lowered:
-        if octet in safe:
-            output.append(chr(octet))
-        else:
-            output.append(f"\\{octet:03d}")
-    return "".join(output)
+    return "".join(_ESCAPED_OCTETS[octet] for octet in lowered)
 
 
 def normalize_name(value: str) -> str:
+    source = value.strip()
+    if _SIMPLE_NAME_RE.match(source) is not None:
+        name = source[:-1].lower() if source.endswith(".") else source.lower()
+        if len(name) <= 253 and (len(name) <= 63 or all(len(label) <= 63 for label in name.split("."))):
+            return name
     labels = _parse_master_name(value)
     return ".".join(_canonical_label(label, value) for label in labels)
 
@@ -157,46 +161,77 @@ def dns_canonical_owner_key(value: str) -> tuple[bytes, ...]:
     Compare raw label octets, not dotted strings, to preserve the ordering
     of escaped dots and escaped decimal octets. ASCII case is insignificant.
     """
+    source = value.strip()
+    if _SIMPLE_NAME_RE.match(source) is not None:
+        name = source[:-1].lower() if source.endswith(".") else source.lower()
+        if len(name) <= 253:
+            labels = name.encode("ascii").split(b".")
+            if len(name) <= 63 or all(len(label) <= 63 for label in labels):
+                return tuple(reversed(labels))
     return tuple(
-        bytes(octet + 32 if 65 <= octet <= 90 else octet for octet in label)
+        label.lower()
         for label in reversed(_parse_master_name(value))
     )
 
 
-def parse_single_name_rdata(rdata: str, label: str, owner: str) -> str:
-    source = rdata.strip()
-    if not source:
-        raise ZoneValidationError("ns_target_empty", f"{label}: empty NS target for {owner}")
+def _parse_single_name_rdata_core(rdata: str, label: str, owner: str) -> str:
+    if "\\" not in rdata:
+        parts = rdata.split()
+        if not parts:
+            raise ZoneValidationError("ns_target_empty", f"{label}: empty NS target for {owner}")
+        if len(parts) > 1:
+            raise ZoneValidationError("ns_rdata_extra", f"{label}: NS record has extra RDATA fields for {owner}")
+        source = parts[0]
+    else:
+        source = rdata.strip()
+        if not source:
+            raise ZoneValidationError("ns_target_empty", f"{label}: empty NS target for {owner}")
 
-    escaped = False
-    index = 0
-    while index < len(source):
-        char = source[index]
-        if escaped:
-            if char.isdigit() and index + 2 < len(source) and source[index : index + 3].isdigit():
-                index += 3
-            else:
+        escaped = False
+        index = 0
+        while index < len(source):
+            char = source[index]
+            if escaped:
+                if char.isdigit() and index + 2 < len(source) and source[index : index + 3].isdigit():
+                    index += 3
+                else:
+                    index += 1
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
                 index += 1
-            escaped = False
-            continue
-        if char == "\\":
-            escaped = True
+                continue
+            if char.isspace():
+                if source[index:].strip():
+                    raise ZoneValidationError("ns_rdata_extra", f"{label}: NS record has extra RDATA fields for {owner}")
+                source = source[:index]
+                break
             index += 1
-            continue
-        if char.isspace():
-            if source[index:].strip():
-                raise ZoneValidationError("ns_rdata_extra", f"{label}: NS record has extra RDATA fields for {owner}")
-            source = source[:index]
-            break
-        index += 1
 
-    if escaped:
-        raise ZoneValidationError("ns_target_escape_dangling", f"{label}: dangling escape in NS target for {owner}")
+        if escaped:
+            raise ZoneValidationError("ns_target_escape_dangling", f"{label}: dangling escape in NS target for {owner}")
 
     target = normalize_name(source)
     if not target:
         raise ZoneValidationError("ns_target_root", f"{label}: root/empty NS target for {owner}")
     return target
+
+
+@functools.lru_cache(maxsize=65536)
+def _cached_valid_ns_rdata(rdata: str) -> str | None:
+    """Cache normalized NS target strings for repeated valid RDATA values."""
+    try:
+        return _parse_single_name_rdata_core(rdata, "", "")
+    except ValueError:
+        return None
+
+
+def parse_single_name_rdata(rdata: str, label: str, owner: str) -> str:
+    cached = _cached_valid_ns_rdata(rdata)
+    if cached is not None:
+        return cached
+    return _parse_single_name_rdata_core(rdata, label, owner)
 
 
 def load_special_zones(path: Path) -> tuple[str, ...]:
@@ -210,8 +245,44 @@ def load_special_zones(path: Path) -> tuple[str, ...]:
     return tuple(sorted(set(zones)))
 
 
+@functools.lru_cache(maxsize=16)
+def _compile_special_zones(zones: tuple[str, ...]):
+    """Precompute O(1) TLD and suffix-set structures for special-zone matching."""
+    zone_set = frozenset(zones)
+    has_root = "" in zone_set
+    tlds = frozenset(zone.rsplit(".", 1)[-1] for zone in zone_set if zone)
+    return zone_set, tlds, has_root
+
+
+def _in_compiled_special_zone(
+    name: str,
+    zone_set: frozenset[str],
+    tlds: frozenset[str],
+    has_root: bool,
+) -> bool:
+    if has_root:
+        return True
+    dot = name.rfind(".")
+    tld = name[dot + 1 :] if dot != -1 else name
+    if tld not in tlds:
+        return False
+    if name in zone_set:
+        return True
+    idx = name.find(".")
+    while idx != -1:
+        if name[idx + 1 :] in zone_set:
+            return True
+        idx = name.find(".", idx + 1)
+    return False
+
+
 def in_special_zone(name: str, zones: tuple[str, ...]) -> bool:
-    return any(name == zone or name.endswith("." + zone) for zone in zones)
+    if not zones:
+        return False
+    if not isinstance(zones, tuple):
+        zones = tuple(sorted(zones))
+    zone_set, tlds, has_root = _compile_special_zones(zones)
+    return _in_compiled_special_zone(name, zone_set, tlds, has_root)
 
 
 def soa_serial(rdata: str):
@@ -225,17 +296,27 @@ def soa_serial(rdata: str):
 
 
 class Aggregate:
-    def __init__(self, db_path: Path, flush_unique: int = 100000):
+    def __init__(self, db_path: Path, flush_unique: int = 250000, cache_kib: int = 65536):
         self.conn = sqlite3.connect(db_path)
         self.conn.execute("PRAGMA journal_mode=OFF")
         self.conn.execute("PRAGMA synchronous=OFF")
         self.conn.execute("PRAGMA temp_store=MEMORY")
-        self.conn.execute("CREATE TABLE ns_counts (nameserver TEXT PRIMARY KEY, delegations INTEGER NOT NULL)")
+        self.conn.execute(f"PRAGMA cache_size=-{int(cache_kib)}")
+        self.conn.execute("PRAGMA page_size=16384")
+        self.conn.execute(
+            "CREATE TABLE ns_counts (nameserver TEXT PRIMARY KEY, delegations INTEGER NOT NULL) WITHOUT ROWID"
+        )
         self.batch = collections.Counter()
         self.flush_unique = flush_unique
 
     def add(self, nameserver: str):
         self.batch[nameserver] += 1
+        if len(self.batch) >= self.flush_unique:
+            self.flush()
+
+    def add_many(self, nameservers):
+        """Increment counts for a batch of unique nameservers per owner."""
+        self.batch.update(nameservers)
         if len(self.batch) >= self.flush_unique:
             self.flush()
 
@@ -245,7 +326,7 @@ class Aggregate:
         self.conn.executemany(
             "INSERT INTO ns_counts(nameserver, delegations) VALUES (?, ?) "
             "ON CONFLICT(nameserver) DO UPDATE SET delegations=delegations+excluded.delegations",
-            self.batch.items(),
+            sorted(self.batch.items()),
         )
         self.conn.commit()
         self.batch.clear()
@@ -257,12 +338,17 @@ class Aggregate:
 
     def write(self, path: Path):
         self.flush()
-        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        nameservers_total = 0
+        delegation_edges = 0
+        with open(path, "w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as fh:
             fh.write("# format=nameserver|delegations\n")
             for name, count in self.conn.execute(
                 "SELECT nameserver, delegations FROM ns_counts ORDER BY nameserver"
             ):
+                nameservers_total += 1
+                delegation_edges += count
                 fh.write(f"{name}|{count}\n")
+        return nameservers_total, delegation_edges
 
     def close(self):
         self.conn.close()
@@ -329,9 +415,22 @@ def process_zone_stream(
     aggregate: Aggregate,
     expected_apex: str | None = None,
 ):
+    if special_zones:
+        if not isinstance(special_zones, tuple):
+            special_zones = tuple(sorted(special_zones))
+        zone_set, tlds, has_root = _compile_special_zones(special_zones)
+    else:
+        zone_set = frozenset()
+        tlds = frozenset()
+        has_root = False
+
+    add_many = getattr(aggregate, "add_many", None)
+    add_one = aggregate.add
+
     records = 0
     apex_hint = normalize_name(expected_apex) if expected_apex is not None else None
     apex = None
+    apex_suffix = ""
     first_soa_serial = "NA"
     soa_count = 0
     saw_final_soa = False
@@ -342,6 +441,8 @@ def process_zone_stream(
     previous_owner_canonical_key = None
     plain_order_possible = True
     canonical_order_possible = True
+    last_owner_raw = None
+    last_owner = ""
     delegated_names = 0
     delegation_edges = 0
     excluded_owners = 0
@@ -353,22 +454,40 @@ def process_zone_stream(
             current_owner = None
             current_targets = set()
             return
-        if in_special_zone(current_owner, special_zones):
-            excluded_owners += 1
-            current_owner = None
-            current_targets = set()
-            return
-        retained = []
-        for target in current_targets:
-            if in_special_zone(target, special_zones):
-                excluded_targets += 1
+        if zone_set:
+            if _in_compiled_special_zone(current_owner, zone_set, tlds, has_root):
+                excluded_owners += 1
+                current_owner = None
+                current_targets = set()
+                return
+            excluded = 0
+            for target in current_targets:
+                if _in_compiled_special_zone(target, zone_set, tlds, has_root):
+                    excluded += 1
+            if excluded == 0:
+                retained = current_targets
+            elif excluded == len(current_targets):
+                excluded_targets += excluded
+                current_owner = None
+                current_targets = set()
+                return
             else:
-                retained.append(target)
-        if retained:
-            delegated_names += 1
-            delegation_edges += len(retained)
+                excluded_targets += excluded
+                retained = [
+                    target
+                    for target in current_targets
+                    if not _in_compiled_special_zone(target, zone_set, tlds, has_root)
+                ]
+        else:
+            retained = current_targets
+
+        delegated_names += 1
+        delegation_edges += len(retained)
+        if add_many is not None:
+            add_many(retained)
+        else:
             for target in retained:
-                aggregate.add(target)
+                add_one(target)
         current_owner = None
         current_targets = set()
 
@@ -382,7 +501,12 @@ def process_zone_stream(
         if len(fields) != 5:
             raise ZoneValidationError(classify_record_fields(line), f"{label}: expected five tab-separated fields at record {records + 1}")
         owner_raw, ttl, rrclass, rrtype, rdata = fields
-        owner = normalize_name(owner_raw)
+        if owner_raw == last_owner_raw:
+            owner = last_owner
+        else:
+            owner = normalize_name(owner_raw)
+            last_owner_raw = owner_raw
+            last_owner = owner
         rrclass = rrclass.lower()
         rrtype = rrtype.lower()
         records += 1
@@ -399,6 +523,7 @@ def process_zone_stream(
                     "apex_hint_missing",
                     f"{label}: first record is not SOA and zone apex cannot be inferred"
                 )
+            apex_suffix = "." + apex
 
         if saw_final_soa:
             raise ZoneValidationError("after_final_soa", f"{label}: records appear after final SOA")
@@ -438,11 +563,17 @@ def process_zone_stream(
             # appear between NS records for the same delegation.
             continue
 
-        if not owner.endswith("." + apex):
-            raise ZoneValidationError("ns_owner_outside_apex", f"{label}: NS delegation owner outside zone {apex}: {owner}")
-
         if current_owner != owner:
-            canonical_key = dns_canonical_owner_key(owner_raw)
+            if not owner.endswith(apex_suffix):
+                raise ZoneValidationError("ns_owner_outside_apex", f"{label}: NS delegation owner outside zone {apex}: {owner}")
+            if canonical_order_possible:
+                canonical_key = (
+                    tuple(reversed(owner.encode("ascii").split(b".")))
+                    if "\\" not in owner
+                    else dns_canonical_owner_key(owner_raw)
+                )
+            else:
+                canonical_key = None
             if previous_owner is not None:
                 # ICANN specifies alphabetical records, but real CZDS
                 # exports use more than one DNS name ordering convention.
@@ -452,7 +583,7 @@ def process_zone_stream(
                 # preventing double counts.
                 if owner < previous_owner:
                     plain_order_possible = False
-                if canonical_key < previous_owner_canonical_key:
+                if canonical_order_possible and canonical_key < previous_owner_canonical_key:
                     canonical_order_possible = False
                 if not (plain_order_possible or canonical_order_possible):
                     raise ZoneValidationError(
@@ -492,7 +623,7 @@ def open_text_stream(path: Path):
         magic = fh.read(2)
     if magic == b"\x1f\x8b":
         return gzip.open(path, "rt", encoding="utf-8", newline="")
-    return open(path, "rt", encoding="utf-8", newline="")
+    return open(path, "rt", encoding="utf-8", newline="", buffering=1024 * 1024)
 
 
 def process_input(path: Path, special_zones, aggregate):
@@ -543,7 +674,7 @@ def main():
     args.counts.parent.mkdir(parents=True, exist_ok=True)
 
     special_zones = load_special_zones(args.special_zones)
-    db_path = args.private_counts.with_suffix(".sqlite")
+    db_path = args.private_counts.with_name(args.private_counts.name + ".sqlite.tmp")
     if db_path.exists():
         db_path.unlink()
     aggregate = Aggregate(db_path)
@@ -552,8 +683,7 @@ def main():
     try:
         for path in sorted(files):
             coverage.extend(process_input(path, special_zones, aggregate))
-        aggregate.write(args.private_counts)
-        nameservers_total, delegation_edges = aggregate.stats()
+        nameservers_total, delegation_edges = aggregate.write(args.private_counts)
     finally:
         aggregate.close()
         if db_path.exists():

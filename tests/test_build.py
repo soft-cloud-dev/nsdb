@@ -1,7 +1,9 @@
 import gzip
 import importlib.util
 import io
+import json
 import pathlib
+import sys
 import tempfile
 import unittest
 
@@ -365,6 +367,137 @@ class BuildTests(unittest.TestCase):
         self.assertTrue(MOD.in_special_zone("1.10.in-addr.arpa", special))
         self.assertFalse(MOD.in_special_zone("examplehome.arpa", special))
         self.assertFalse(MOD.in_special_zone("example.com", special))
+        self.assertFalse(MOD.in_special_zone("example.com", ()))
+
+    def test_normalize_name_fast_path_matches_slow_path_at_boundaries(self):
+        max_valid = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61]) + "."
+        samples = [
+            "NS1.Cloudflare.Com.",
+            "my_host-1.Example.net",
+            "xn--ns-nt3n.rackspace.com.",
+            "XN--.EXAMPLE.",
+            max_valid,
+            ".",
+        ]
+        for sample in samples:
+            expected = ".".join(
+                MOD._canonical_label(label, sample)
+                for label in MOD._parse_master_name(sample)
+            )
+            self.assertEqual(MOD.normalize_name(sample), expected)
+
+    def test_dns_canonical_owner_key_fast_path_matches_escaped_path(self):
+        samples = [
+            "NS1.Cloudflare.Com.",
+            "a.ns1.biz.",
+            r"foo\046bar.Example.",
+            ".",
+        ]
+        for sample in samples:
+            expected = tuple(
+                label.lower()
+                for label in reversed(MOD._parse_master_name(sample))
+            )
+            self.assertEqual(MOD.dns_canonical_owner_key(sample), expected)
+
+    def test_cached_ns_rdata_does_not_suppress_invalid_context(self):
+        self.assertEqual(MOD.parse_single_name_rdata("ns1.example.net.", "z1", "a.example"), "ns1.example.net")
+        self.assertEqual(MOD.parse_single_name_rdata("ns1.example.net.", "z2", "b.example"), "ns1.example.net")
+        with self.assertRaisesRegex(ValueError, "z3:.*c\\.example"):
+            MOD.parse_single_name_rdata("ns1.example.net. extra", "z3", "c.example")
+
+    def test_sqlite_aggregate_merges_across_multiple_flushes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            db_path = tmp_path / "agg.sqlite"
+            out_path = tmp_path / "counts.txt"
+            agg = MOD.Aggregate(db_path, flush_unique=2, cache_kib=1024)
+            try:
+                agg.add_many(["ns2.example.net", "ns1.example.net"])
+                agg.add_many(["ns3.example.net", "ns1.example.net"])
+                agg.add("ns2.example.net")
+                total, edges = agg.write(out_path)
+                self.assertEqual((total, edges), (3, 5))
+                self.assertEqual(agg.stats(), (3, 5))
+            finally:
+                agg.close()
+
+            self.assertEqual(
+                out_path.read_text(encoding="utf-8"),
+                "# format=nameserver|delegations\n"
+                "ns1.example.net|2\n"
+                "ns2.example.net|2\n"
+                "ns3.example.net|1\n",
+            )
+
+    def test_main_builds_aggregate_from_gzipped_and_plain_zones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            zones_dir = tmp_path / "zones"
+            zones_dir.mkdir()
+            plain_zone = zones_dir / "example.txt"
+            gz_zone = zones_dir / "example2.txt.gz"
+
+            plain_zone.write_text(
+                "\n".join([
+                    "example.\t3600\tIN\tSOA\tns.example. hostmaster.example. 10 2 3 4 5",
+                    "example.\t3600\tIN\tNS\tns.example.",
+                    "a.example.\t3600\tIN\tNS\tns1.shared.net.",
+                    "a.example.\t3600\tIN\tNS\tns2.shared.net.",
+                    "b.example.\t3600\tIN\tNS\tns.home.arpa.",
+                    "example.\t3600\tIN\tSOA\tns.example. hostmaster.example. 10 2 3 4 5",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with gzip.open(gz_zone, "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "\n".join([
+                        "example2.\t3600\tIN\tSOA\tns.example2. hostmaster.example2. 20 2 3 4 5",
+                        "c.example2.\t3600\tIN\tNS\tns1.shared.net.",
+                        "d.example2.\t3600\tIN\tA\t192.0.2.1",
+                        "example2.\t3600\tIN\tSOA\tns.example2. hostmaster.example2. 20 2 3 4 5",
+                    ]) + "\n"
+                )
+            (zones_dir / "manifest.json").write_text(
+                json.dumps({"files": [{"filename": "example.txt"}, {"filename": "example2.txt.gz"}]}),
+                encoding="utf-8",
+            )
+
+            private_counts = tmp_path / "out" / "nameserver-counts.txt"
+            coverage_path = tmp_path / "out" / "coverage.txt"
+            counts_path = tmp_path / "out" / "counts.txt"
+            old_argv = sys.argv
+            try:
+                sys.argv = [
+                    "build_nsdb.py",
+                    "--zones-dir", str(zones_dir),
+                    "--special-zones", str(ROOT / "config" / "locally-served-dns-zones.txt"),
+                    "--private-counts", str(private_counts),
+                    "--coverage", str(coverage_path),
+                    "--counts", str(counts_path),
+                ]
+                MOD.main()
+            finally:
+                sys.argv = old_argv
+
+            self.assertFalse(private_counts.with_name(private_counts.name + ".sqlite.tmp").exists())
+            self.assertEqual(
+                private_counts.read_text(encoding="utf-8"),
+                "# format=nameserver|delegations\n"
+                "ns1.shared.net|2\n"
+                "ns2.shared.net|1\n",
+            )
+            self.assertEqual(
+                counts_path.read_text(encoding="utf-8"),
+                "coverage_complete=true\n"
+                "excluded_zones=none\n"
+                "zones=2\n"
+                "delegated_names=2\n"
+                "delegation_edges=3\n"
+                "nameservers_total=2\n"
+                "locally_served_owners_excluded=0\n"
+                "locally_served_ns_targets_excluded=1\n",
+            )
 
 
 if __name__ == "__main__":

@@ -26,6 +26,9 @@ class DiscardAggregate:
         # Never persist or print a nameserver or a domain-to-NS relationship.
         pass
 
+    def add_many(self, nameservers) -> None:
+        pass
+
 
 def has_nonleading_soa(path: Path) -> bool:
     if tarfile.is_tarfile(path):
